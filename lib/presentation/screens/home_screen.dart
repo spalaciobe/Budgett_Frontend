@@ -1145,6 +1145,14 @@ class _HomeRowGroup extends _HomeRow {
 
 // ─── Single-transaction tile (extracted from the old inline itemBuilder) ──────
 
+/// An amount for a list row, whose currency is spelled out on a line of its
+/// own beneath it — hence a bare '$' for dollars too, rather than 'US$'.
+/// Passing the currency is what gives USD its cents: without it the amount
+/// went through the peso format and US$2,35 showed as $2.
+String _listAmount(double amount, String currency) => currency == 'USD'
+    ? '\$${CurrencyFormatter.format(amount, currency: 'USD', includeSymbol: false)}'
+    : CurrencyFormatter.format(amount);
+
 class _TransactionListTile extends StatelessWidget {
   final Transaction transaction;
   final Map<String, String> accountMap;
@@ -1246,7 +1254,7 @@ class _TransactionListTile extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                '${isTransfer ? '' : (isExpense ? '−' : '+')}${CurrencyFormatter.format(t.amount)}',
+                '${isTransfer ? '' : (isExpense ? '−' : '+')}${_listAmount(t.amount, t.currency)}',
                 maxLines: 1,
                 overflow: TextOverflow.fade,
                 style: TextStyle(
@@ -1459,7 +1467,7 @@ class _InstallmentGroupTileState extends State<_InstallmentGroupTile> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    '−${CurrencyFormatter.format(perCuota)}',
+                    '−${_listAmount(perCuota, sample.currency)}',
                     style: TextStyle(
                       color: color,
                       fontWeight: FontWeight.bold,
@@ -1467,7 +1475,7 @@ class _InstallmentGroupTileState extends State<_InstallmentGroupTile> {
                     ),
                   ),
                   Text(
-                    '× $numCuotas · ${CurrencyFormatter.format(total)}',
+                    '× $numCuotas · ${_listAmount(total, sample.currency)}',
                     style: TextStyle(
                       fontSize: 10,
                       color: theme.colorScheme.onSurface.withValues(alpha: 0.5),

@@ -719,6 +719,62 @@ class CaptureIngestService {
     return financeRepo.addTransactionWithReturn(data);
   }
 
+  /// Records [message] as a card purchase split into installments: the
+  /// counterpart of [postTransaction] for a purchase the bank deferred, and
+  /// shaped like it — same description, merchant, note, capture link,
+  /// payment instant and location, on the purchase and on every cuota.
+  ///
+  /// [account] must be a credit card with billing rules. Returns the id of
+  /// the purchase (the installment parent).
+  Future<String> postInstallmentPurchase({
+    required CapturedMessage message,
+    required ParsedMessage parsed,
+    required Account account,
+    required Bank bank,
+    required String merchantDisplay,
+    required int numCuotas,
+    required bool hasInterest,
+    required double interestRate,
+    String? description,
+    String? categoryId,
+    String? subCategoryId,
+    String? expenseGroupId,
+    String? movementType,
+    String? sourceName,
+  }) {
+    final kind = parsed.kind ?? MessageKind.purchase;
+    final occurredAt = parsed.occurredAt;
+    return financeRepo.createInstallmentPurchase(
+      accountId: account.id,
+      amount: parsed.amount!,
+      numCuotas: numCuotas,
+      hasInterest: hasInterest,
+      interestRate: interestRate,
+      purchaseDate: occurredAt,
+      currency: parsed.currency ?? 'COP',
+      description: (description?.trim().isNotEmpty ?? false)
+          ? description!.trim()
+          : merchantDisplay,
+      rules: account.creditCardRules!,
+      bank: bank,
+      categoryId: categoryId,
+      subCategoryId: subCategoryId,
+      expenseGroupId: categoryId != null ? expenseGroupId : null,
+      notes: _buildNotes(message, parsed, sourceName),
+      place: merchantDisplay,
+      movementType: movementType ?? kind.movementType,
+      extraFields: {
+        'occurred_at': occurredAt.toUtc().toIso8601String(),
+        'auto_captured': true,
+        'captured_message_id': message.id,
+        if (message.latitude != null) 'latitude': message.latitude,
+        if (message.longitude != null) 'longitude': message.longitude,
+        if (message.locationLabel != null)
+          'location_label': message.locationLabel,
+      },
+    );
+  }
+
   /// What [copy] knows that [original] does not.
   ///
   /// The copies of one purchase each carry part of it: the card charge has

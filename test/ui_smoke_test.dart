@@ -135,6 +135,7 @@ Transaction _tx({
   String date = '2026-04-15',
   String? place,
   String accountId = 'acc',
+  String currency = 'COP',
 }) =>
     Transaction.fromJson({
       'id': id,
@@ -144,6 +145,7 @@ Transaction _tx({
       'date': date,
       'type': type,
       'status': status,
+      'currency': currency,
       if (place != null) 'place': place,
     });
 
@@ -215,6 +217,8 @@ class _FakeFinanceRepository extends FinanceRepository {
     _tx(id: 't2', description: 'Mercado Éxito', amount: 320_000),
     _tx(id: 't3', description: 'Netflix', amount: 49_900, date: '2026-04-05', accountId: 'acc-2'),
     _tx(id: 't4', description: 'Uber', amount: 18_500, date: '2026-04-12', status: 'pending'),
+    // Cents on purpose: USD rows used to be formatted as pesos and showed $2.
+    _tx(id: 't5', description: 'Uber', amount: 2.35, date: '2026-04-13', currency: 'USD'),
   ];
 
   static final _categories = [
@@ -580,16 +584,17 @@ List<Override> _captureOverrides({
   List<CapturedMessage>? pending,
   List<CapturedMessage>? history,
   CaptureStatus status = _captureStatus,
+  FinanceRepository? repository,
+  Map<String, String> cardMap = const {'bancolombia|1234': 'acc-1'},
 }) =>
     [
-      ...financeOverrides(),
+      ...financeOverrides(repository: repository),
       captureStatusProvider.overrideWith((ref) async => status),
       captureSourcesProvider.overrideWith((ref) async => _captureSources),
       merchantAliasesProvider.overrideWith((ref) async => _merchantAliases),
       // The review sheet pre-fills the account from this, so the target
       // has to render with a realistic mapping rather than an error.
-      captureCardMappingsProvider.overrideWith(
-          (ref) async => const {'bancolombia|1234': 'acc-1'}),
+      captureCardMappingsProvider.overrideWith((ref) async => cardMap),
       pendingCapturesProvider
           .overrideWith((ref) async => pending ?? [_capturedMessage()]),
       captureHistoryProvider.overrideWith((ref) async => history ?? const []),
@@ -634,6 +639,24 @@ class _Target {
   final Future<void> Function(WidgetTester tester)? interact;
 
   const _Target(this.builder, {this.overrides = const [], this.interact});
+}
+
+/// Ticks the installment checkbox labelled [label] and scrolls the schedule
+/// preview into the shot.
+Future<void> _openInstallments(WidgetTester tester, String label) async {
+  final toggle = find.text(label);
+  if (toggle.evaluate().isEmpty) return;
+  await tester.ensureVisible(toggle);
+  await tester.pump();
+  await tester.tap(toggle);
+  for (var i = 0; i < 5; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  final preview = find.text('Installment schedule preview');
+  if (preview.evaluate().isNotEmpty) {
+    await tester.ensureVisible(preview);
+    await tester.pump(const Duration(milliseconds: 300));
+  }
 }
 
 Widget _wrap(Widget child, {double maxWidth = 380}) => Padding(
@@ -843,6 +866,16 @@ final _targets = <String, _Target>{
     ),
     overrides: financeOverrides(),
   ),
+  // A plain card expense being turned into an installment purchase.
+  'dialog_edit_transaction_installments': _Target(
+    () => Scaffold(
+      body: EditTransactionDialog(
+          transaction: _tx(accountId: 'cc-bc', amount: 1_200_000)),
+    ),
+    overrides: financeOverrides(repository: _CardsFinanceRepository()),
+    interact: (tester) =>
+        _openInstallments(tester, 'Convert to installments'),
+  ),
   // The form people use most, and the one that had fourteen fields on screen
   // at once. Captured collapsed (the default) so the shot shows what someone
   // actually faces when they tap +.
@@ -993,6 +1026,16 @@ final _targets = <String, _Target>{
   'review_capture_sheet': _Target(
     () => ReviewCaptureSheet(message: _capturedMessage()),
     overrides: _captureOverrides(),
+  ),
+  // A card purchase the bank deferred: the card is resolved from its last
+  // four digits, and the installment plan is open with its schedule.
+  'review_capture_sheet_installments': _Target(
+    () => ReviewCaptureSheet(message: _capturedMessage()),
+    overrides: _captureOverrides(
+      repository: _CardsFinanceRepository(),
+      cardMap: const {'bancolombia|1234': 'cc-bc'},
+    ),
+    interact: (tester) => _openInstallments(tester, 'Pay in installments'),
   ),
   'screen_capture_inbox': _Target(
     () => const CaptureInboxScreen(),

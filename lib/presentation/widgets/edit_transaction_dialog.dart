@@ -14,6 +14,7 @@ import 'package:budgett_frontend/presentation/widgets/credit_card_billing_simula
 import '../../core/app_theme.dart';
 import '../../core/app_text.dart';
 import 'form_fields.dart';
+import 'installments_section.dart';
 import 'package:budgett_frontend/core/parsing/text_normalizer.dart';
 import 'package:budgett_frontend/presentation/providers/message_capture_provider.dart';
 import 'package:collection/collection.dart';
@@ -58,11 +59,9 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
 
   bool _isLoading = false;
 
-  // Installment state (populated when editing an installment parent)
-  int _numCuotas = 12;
-  bool _interestFree = true;
-  late TextEditingController _interestRateController;
-  static const _cuotasOptions = [2, 3, 6, 9, 12, 18, 24, 36, 48];
+  /// The purchase's installment plan when editing an installment parent;
+  /// otherwise the "convert to installments" choice for a card expense.
+  late final InstallmentOptions _installments;
 
   // Recurrence state (user can promote this transaction to a recurring one)
   bool _isRecurring = false;
@@ -95,16 +94,13 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
     _status = t.status;
     _isUsdPayment = t.isCrossCurrencyPayment;
 
-    // Installment parent: restore installment config state
-    if (t.isInstallmentParent) {
-      _numCuotas = t.numCuotas ?? 12;
-      _interestFree = !(t.hasInterest ?? false);
-      final ratePercent = (t.interestRate ?? 0.0) * 100;
-      _interestRateController = TextEditingController(
-          text: ratePercent > 0 ? ratePercent.toStringAsFixed(3) : '');
-    } else {
-      _interestRateController = TextEditingController();
-    }
+    _installments = t.isInstallmentParent
+        ? InstallmentOptions.fromPurchase(
+            numCuotas: t.numCuotas,
+            hasInterest: t.hasInterest,
+            interestRate: t.interestRate,
+          )
+        : InstallmentOptions();
   }
 
   @override
@@ -113,9 +109,29 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
     _descriptionController.dispose();
     _notesController.dispose();
     _fxRateController.dispose();
-    _interestRateController.dispose();
+    _installments.dispose();
     super.dispose();
   }
+
+  Account? get _selectedAccount => _flattenAccounts(
+          ref.read(accountsProvider).valueOrNull ?? const [])
+      .firstWhereOrNull((a) => a.id == _selectedAccountId);
+
+  /// A single card expense can be turned into an installment purchase —
+  /// most often one recorded as a plain charge before the bank's "a N
+  /// cuotas" was noticed. Cuotas and card payments cannot.
+  bool get _canConvertToInstallments {
+    final t = widget.transaction;
+    return !t.isInstallmentParent &&
+        !t.isInstallmentChild &&
+        !t.isCreditCardPayment &&
+        t.type == 'expense' &&
+        _selectedType == 'expense' &&
+        _selectedAccount?.type == 'credit_card';
+  }
+
+  bool get _convertsToInstallments =>
+      _installments.enabled && _canConvertToInstallments;
 
   /// Flattens the parent/pocket tree so pockets are selectable alongside
   /// top-level accounts.
@@ -307,8 +323,9 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
     try {
       final repo = ref.read(financeRepositoryProvider);
 
-      if (widget.transaction.isInstallmentParent) {
-        // Installment parent: regenerate schedule.
+      if (widget.transaction.isInstallmentParent || _convertsToInstallments) {
+        // Installment parent: regenerate schedule. Plain expense being
+        // converted: replace it with a new installment purchase.
         final accounts = ref.read(accountsProvider).valueOrNull ?? [];
         final account = _flattenAccounts(accounts)
             .firstWhereOrNull((a) => a.id == _selectedAccountId);
@@ -336,41 +353,66 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
           setState(() => _isLoading = false);
           return;
         }
-        final rate = _interestFree
-            ? 0.0
-            : (double.tryParse(
-                        _interestRateController.text.replaceAll(',', '')) ??
-                    0.0) /
-                100.0;
         final String? finalCategoryId = transactionData['category_id'] as String?;
         final String? finalSubCategoryId =
             transactionData['sub_category_id'] as String?;
+        final t = widget.transaction;
+        final amount =
+            CurrencyFormatter.parse(_amountController.text, currency: _currency);
+        final notes =
+            _notesController.text.isNotEmpty ? _notesController.text : null;
 
-        await repo.updateInstallmentPurchase(
-          parentId: widget.transaction.id,
-          accountId: _selectedAccountId!,
-          amount: CurrencyFormatter.parse(_amountController.text,
-              currency: _currency),
-          numCuotas: _numCuotas,
-          hasInterest: !_interestFree,
-          interestRate: rate,
-          purchaseDate: _selectedDate,
-          currency: _currency,
-          description: _descriptionController.text,
-          rules: account!.creditCardRules!,
-          bank: bank,
-          categoryId: finalCategoryId,
-          subCategoryId: finalSubCategoryId,
-          expenseGroupId: null,
-          notes: _notesController.text.isNotEmpty ? _notesController.text : null,
-          movementType: null,
-          status: _status,
-        );
+        // The merchant, expense group and movement type have no field in
+        // this dialog, so they are carried over as they are. They used to
+        // be passed as null, which wiped them on every edit of a purchase.
+        if (t.isInstallmentParent) {
+          await repo.updateInstallmentPurchase(
+            parentId: t.id,
+            accountId: _selectedAccountId!,
+            amount: amount,
+            numCuotas: _installments.numCuotas,
+            hasInterest: !_installments.interestFree,
+            interestRate: _installments.monthlyRate,
+            purchaseDate: _selectedDate,
+            currency: _currency,
+            description: _descriptionController.text,
+            rules: account!.creditCardRules!,
+            bank: bank,
+            categoryId: finalCategoryId,
+            subCategoryId: finalSubCategoryId,
+            expenseGroupId: t.expenseGroupId,
+            notes: notes,
+            place: t.place,
+            movementType: t.movementType,
+            status: _status,
+          );
+        } else {
+          await repo.convertToInstallmentPurchase(
+            transactionId: t.id,
+            accountId: _selectedAccountId!,
+            amount: amount,
+            numCuotas: _installments.numCuotas,
+            hasInterest: !_installments.interestFree,
+            interestRate: _installments.monthlyRate,
+            purchaseDate: _selectedDate,
+            currency: _currency,
+            description: _descriptionController.text,
+            rules: account!.creditCardRules!,
+            bank: bank,
+            categoryId: finalCategoryId,
+            subCategoryId: finalSubCategoryId,
+            expenseGroupId: finalCategoryId != null ? t.expenseGroupId : null,
+            notes: notes,
+            place: t.place,
+            movementType: t.movementType,
+            status: _status,
+          );
+        }
       } else {
         await repo.updateTransaction(widget.transaction.id, transactionData);
       }
 
-      if (_isRecurring) {
+      if (_isRecurring && !_convertsToInstallments) {
         DateTime nextDate = _selectedDate;
         switch (_frequency) {
           case 'daily':
@@ -418,9 +460,11 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content: Text(_isRecurring
-                  ? 'Transaction updated and recurrence created'
-                  : 'Transaction updated successfully')),
+              content: Text(_convertsToInstallments
+                  ? 'Converted to ${_installments.numCuotas} installments'
+                  : _isRecurring
+                      ? 'Transaction updated and recurrence created'
+                      : 'Transaction updated successfully')),
         );
       }
     } catch (e) {
@@ -722,6 +766,9 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
                         value: _selectedType,
                         onChanged: (v) => setState(() {
                           _selectedType = v;
+                          if (!widget.transaction.isInstallmentParent) {
+                            _installments.enabled = false;
+                          }
                           if (_selectedType != 'income') {
                             _isReimbursement = false;
                           }
@@ -771,6 +818,13 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
                         label: widget.transaction.isInstallmentChild
                             ? 'Amount (managed by parent purchase)'
                             : 'Amount',
+                        // The installment preview is computed from it.
+                        onChanged: (_) {
+                          if (widget.transaction.isInstallmentParent ||
+                              _installments.enabled) {
+                            setState(() {});
+                          }
+                        },
                       ),
                       const SizedBox(height: 10),
 
@@ -934,50 +988,26 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
                       ),
                       const SizedBox(height: 10),
 
-                      // Installment parent: cuota config fields
-                      if (widget.transaction.isInstallmentParent) ...[
-                        const Divider(),
-                        const Text('Installment settings',
-                            style: TextStyle(
-                                fontWeight: FontWeight.w600, fontSize: 14)),
-                        const SizedBox(height: 8),
-                        DropdownButtonFormField<int>(
-                          value: _cuotasOptions.contains(_numCuotas)
-                              ? _numCuotas
-                              : 12,
-                          isExpanded: true,
-                          decoration: const InputDecoration(
-                            labelText: 'Number of installments',
-                            border: OutlineInputBorder(),
-                          ),
-                          items: _cuotasOptions
-                              .map((n) =>
-                                  DropdownMenuItem(value: n, child: Text('$n')))
-                              .toList(),
-                          onChanged: (v) => setState(() => _numCuotas = v!),
+                      // Installment plan: always open on an installment
+                      // purchase; a toggle on a plain card expense.
+                      if (widget.transaction.isInstallmentParent ||
+                          _canConvertToInstallments) ...[
+                        InstallmentsSection(
+                          options: _installments,
+                          account: _selectedAccount,
+                          amount: CurrencyFormatter.parse(
+                              _amountController.text,
+                              currency: _currency),
+                          currency: _currency,
+                          purchaseDate: _selectedDate,
+                          onChanged: () => setState(() {}),
+                          showToggle:
+                              !widget.transaction.isInstallmentParent,
+                          toggleLabel: 'Convert to installments',
+                          toggleSubtitle:
+                              'Replaces this charge with a purchase split '
+                              'into monthly cuotas',
                         ),
-                        const SizedBox(height: 12),
-                        CheckboxListTile(
-                          title: const Text('Interest-free'),
-                          value: _interestFree,
-                          onChanged: (v) =>
-                              setState(() => _interestFree = v ?? true),
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                        if (!_interestFree) ...[
-                          const SizedBox(height: 8),
-                          TextFormField(
-                            controller: _interestRateController,
-                            decoration: const InputDecoration(
-                              labelText: 'Monthly interest rate (%)',
-                              suffixText: '%',
-                              border: OutlineInputBorder(),
-                            ),
-                            keyboardType: const TextInputType.numberWithOptions(
-                                decimal: true),
-                            onChanged: (_) => setState(() {}),
-                          ),
-                        ],
                         const SizedBox(height: 10),
                       ],
 
@@ -1007,7 +1037,8 @@ class _EditTransactionDialogState extends ConsumerState<EditTransactionDialog> {
 
                         // Make recurring (not available for installment parent/child)
                         if (!widget.transaction.isInstallmentParent &&
-                            !widget.transaction.isInstallmentChild) ...[
+                            !widget.transaction.isInstallmentChild &&
+                            !_convertsToInstallments) ...[
                           const Divider(),
                           SwitchListTile(
                             title: const Text('Make recurring?'),

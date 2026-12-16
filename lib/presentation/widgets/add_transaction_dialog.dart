@@ -10,17 +10,15 @@ import 'package:budgett_frontend/presentation/providers/fx_rate_provider.dart';
 import 'package:budgett_frontend/data/models/recurring_transaction_model.dart';
 import 'package:budgett_frontend/data/models/expense_group_model.dart';
 import '../../core/utils/credit_card_calculator.dart';
-import '../../core/utils/installment_calculator.dart';
 import '../../data/models/account_model.dart';
 import '../../data/repositories/finance_repository.dart';
 import '../../data/models/bank_model.dart';
 import '../../data/repositories/bank_repository.dart';
 import 'package:budgett_frontend/presentation/widgets/credit_card_billing_simulator.dart';
 import 'package:budgett_frontend/presentation/widgets/discard_guard.dart';
-import 'package:intl/intl.dart';
-import '../../core/app_theme.dart';
 import '../../core/app_text.dart';
 import 'form_fields.dart';
+import 'installments_section.dart';
 
 class AddTransactionDialog extends ConsumerStatefulWidget {
   const AddTransactionDialog({super.key, this.draft});
@@ -76,12 +74,7 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
   String _currency = 'COP';
   bool _isUsdPayment = false; // cross-currency CC payment
 
-  // Installment fields
-  bool _payInInstallments = false;
-  int _numCuotas = 12;
-  bool _interestFree = true;
-  final _interestRateController = TextEditingController();
-  static const _cuotasOptions = [2, 3, 6, 9, 12, 18, 24, 36, 48];
+  final _installments = InstallmentOptions();
 
   /// Flattens the parent/pocket tree so pockets are selectable alongside
   /// top-level accounts.
@@ -220,7 +213,7 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
     _descriptionController.dispose();
     _notesController.dispose();
     _fxRateController.dispose();
-    _interestRateController.dispose();
+    _installments.dispose();
     super.dispose();
   }
 
@@ -401,7 +394,7 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
       final repo = ref.read(financeRepositoryProvider);
 
       // Installment purchase path (CC expense only).
-      if (_payInInstallments && _isCreditCardExpense) {
+      if (_installments.enabled && _isCreditCardExpense) {
         final account = _selectedAccount;
         if (account?.creditCardRules == null) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -410,12 +403,6 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
           );
           return;
         }
-        final rate = _interestFree
-            ? 0.0
-            : (double.tryParse(
-                        _interestRateController.text.replaceAll(',', '')) ??
-                    0.0) /
-                100.0;
         final bank = await ref.read(bankRepositoryProvider).getBanks().then(
               (banks) => banks.firstWhere(
                 (b) => b.id == account!.creditCardRules!.bankId,
@@ -426,9 +413,9 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
           accountId: _selectedAccountId!,
           amount: CurrencyFormatter.parse(_amountController.text,
               currency: _currency),
-          numCuotas: _numCuotas,
-          hasInterest: !_interestFree,
-          interestRate: rate,
+          numCuotas: _installments.numCuotas,
+          hasInterest: !_installments.interestFree,
+          interestRate: _installments.monthlyRate,
           purchaseDate: _selectedDate,
           currency: _currency,
           description: _descriptionController.text,
@@ -512,206 +499,6 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
     }
   }
 
-  Widget _buildInstallmentsSection() {
-    final account = _selectedAccount;
-    final defaultRate =
-        (account?.creditCardRules?.defaultInstallmentRate ?? 0.0) * 100;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Divider(),
-        CheckboxListTile(
-          title: const Text('Pay in installments'),
-          value: _payInInstallments,
-          onChanged: (v) {
-            setState(() {
-              _payInInstallments = v ?? false;
-              if (_payInInstallments &&
-                  _interestRateController.text.isEmpty &&
-                  defaultRate > 0) {
-                _interestRateController.text = defaultRate.toStringAsFixed(3);
-              }
-            });
-          },
-          contentPadding: EdgeInsets.zero,
-        ),
-        if (_payInInstallments) ...[
-          const SizedBox(height: 8),
-          DropdownButtonFormField<int>(
-            value: _cuotasOptions.contains(_numCuotas) ? _numCuotas : 12,
-            isExpanded: true,
-            decoration: const InputDecoration(
-              labelText: 'Number of installments',
-              border: OutlineInputBorder(),
-            ),
-            items: _cuotasOptions
-                .map((n) => DropdownMenuItem(value: n, child: Text('$n')))
-                .toList(),
-            onChanged: (v) => setState(() => _numCuotas = v!),
-          ),
-          const SizedBox(height: 12),
-          CheckboxListTile(
-            title: const Text('Interest-free'),
-            value: _interestFree,
-            onChanged: (v) {
-              setState(() {
-                _interestFree = v ?? true;
-                if (!_interestFree &&
-                    _interestRateController.text.isEmpty &&
-                    defaultRate > 0) {
-                  _interestRateController.text = defaultRate.toStringAsFixed(3);
-                }
-              });
-            },
-            contentPadding: EdgeInsets.zero,
-          ),
-          if (!_interestFree) ...[
-            const SizedBox(height: 8),
-            TextFormField(
-              controller: _interestRateController,
-              decoration: const InputDecoration(
-                labelText: 'Monthly interest rate (%)',
-                suffixText: '%',
-                border: OutlineInputBorder(),
-                hintText: 'e.g. 2.500',
-              ),
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              onChanged: (_) => setState(() {}),
-              validator: (v) {
-                if (!_payInInstallments || _interestFree) return null;
-                final parsed = double.tryParse(v?.replaceAll(',', '') ?? '');
-                if (parsed == null || parsed < 0) {
-                  return 'Enter a valid rate (0 or greater)';
-                }
-                return null;
-              },
-            ),
-          ],
-          const SizedBox(height: 12),
-          _buildInstallmentSchedulePreview(),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildInstallmentSchedulePreview() {
-    final account = _selectedAccount;
-    if (account?.creditCardRules == null) return const SizedBox();
-
-    final principal =
-        CurrencyFormatter.parse(_amountController.text, currency: _currency);
-    if (principal <= 0) {
-      return const Text(
-        'Enter an amount to see the installment preview.',
-        style: AppText.caption,
-      );
-    }
-
-    final rate = _interestFree
-        ? 0.0
-        : (double.tryParse(_interestRateController.text.replaceAll(',', '')) ??
-                0.0) /
-            100.0;
-
-    // Build a simple synchronous preview using available rules (bank is unknown
-    // here, so we use a dummy Bank with no holiday adjustments for the preview).
-    final rules = account!.creditCardRules!;
-    final dummyBank = Bank(id: '0', name: '', code: '');
-    List<InstallmentScheduleEntry> entries;
-    try {
-      entries = InstallmentCalculator.generateSchedule(
-        purchaseDate: _selectedDate,
-        rules: rules,
-        bank: dummyBank,
-        numCuotas: _numCuotas,
-        hasInterest: !_interestFree,
-        monthlyRate: rate,
-        principal: principal,
-      );
-    } catch (_) {
-      return const SizedBox();
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('Installment schedule preview',
-            style: AppText.cardName),
-        const SizedBox(height: 6),
-        Table(
-          columnWidths: const {
-            0: FixedColumnWidth(32),
-            1: FlexColumnWidth(),
-            2: FlexColumnWidth(),
-            3: FlexColumnWidth(),
-          },
-          children: [
-            TableRow(
-              decoration:
-                  BoxDecoration(color: context.muted.withValues(alpha: 0.12)),
-              children: const [
-                Padding(
-                  padding: EdgeInsets.symmetric(vertical: 4, horizontal: 4),
-                  child: Text('#',
-                      style:
-                          AppText.badge),
-                ),
-                Padding(
-                  padding: EdgeInsets.symmetric(vertical: 4),
-                  child: Text('Amount',
-                      style:
-                          AppText.badge),
-                ),
-                Padding(
-                  padding: EdgeInsets.symmetric(vertical: 4),
-                  child: Text('Period',
-                      style:
-                          AppText.badge),
-                ),
-                Padding(
-                  padding: EdgeInsets.symmetric(vertical: 4),
-                  child: Text('Payment date',
-                      style:
-                          AppText.badge),
-                ),
-              ],
-            ),
-            ...entries.map((e) => TableRow(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                          vertical: 3, horizontal: 4),
-                      child: Text('${e.number}',
-                          style: AppText.caption),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Text(
-                          CurrencyFormatter.format(e.amount,
-                              currency: _currency),
-                          style: AppText.caption),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Text(e.billingPeriod,
-                          style: AppText.caption),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Text(
-                          '${e.paymentDate.day}/${e.paymentDate.month}/${e.paymentDate.year}',
-                          style: AppText.caption),
-                    ),
-                  ],
-                )),
-          ],
-        ),
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final accountsAsync = ref.watch(accountsProvider);
@@ -765,7 +552,7 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
                       // Reset currency, installments and sinking-fund links when changing type
                       if (!_isCreditCardExpense) _currency = 'COP';
                       _isUsdPayment = false;
-                      _payInInstallments = false;
+                      _installments.enabled = false;
                       _fundedByCategoryId = null;
                       _savingsContributionCategoryId = null;
                       if (_selectedType != 'income') _isReimbursement = false;
@@ -827,7 +614,7 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
                             // Reset currency and installments when switching accounts
                             _currency = 'COP';
                             _isUsdPayment = false;
-                            _payInInstallments = false;
+                            _installments.enabled = false;
                           }),
                         ),
                         if (_selectedAccount != null &&
@@ -975,7 +762,15 @@ class _AddTransactionDialogState extends ConsumerState<AddTransactionDialog> {
 
                   // Installments section (CC expense only)
                   if (_isCreditCardExpense && _selectedType == 'expense') ...[
-                    _buildInstallmentsSection(),
+                    InstallmentsSection(
+                      options: _installments,
+                      account: _selectedAccount,
+                      amount: CurrencyFormatter.parse(_amountController.text,
+                          currency: _currency),
+                      currency: _currency,
+                      purchaseDate: _selectedDate,
+                      onChanged: () => setState(() {}),
+                    ),
                     const SizedBox(height: 10),
                   ],
 

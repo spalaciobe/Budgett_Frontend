@@ -11,6 +11,7 @@ import 'package:budgett_frontend/core/parsing/text_normalizer.dart';
 import 'package:budgett_frontend/core/utils/error_messages.dart';
 import 'package:budgett_frontend/core/utils/maps_link.dart';
 import 'package:budgett_frontend/data/models/account_model.dart';
+import 'package:budgett_frontend/data/models/bank_model.dart';
 import 'package:budgett_frontend/data/models/captured_message_model.dart';
 import 'package:budgett_frontend/data/models/fx_rate_model.dart';
 import 'package:budgett_frontend/data/models/category_model.dart';
@@ -21,6 +22,7 @@ import 'package:budgett_frontend/presentation/providers/fx_rate_provider.dart';
 import 'package:budgett_frontend/presentation/providers/message_capture_provider.dart';
 import 'package:budgett_frontend/presentation/utils/currency_formatter.dart';
 import 'package:budgett_frontend/presentation/widgets/form_fields.dart';
+import 'package:budgett_frontend/presentation/widgets/installments_section.dart';
 import 'package:budgett_frontend/presentation/widgets/maps_link.dart';
 import '../../core/utils/date_format.dart';
 
@@ -78,7 +80,24 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
   /// waits on the aliases, the account and the TRM, so it runs from build.
   bool _currencySeeded = false;
 
+  /// Card purchases the bank deferred ("compra a N cuotas") are recorded as
+  /// an installment purchase instead of one charge.
+  final _installments = InstallmentOptions();
+
   CapturedMessage get _message => widget.message;
+
+  Account? _accountById(String? id) => id == null
+      ? null
+      : _flatten(ref.read(accountsProvider).valueOrNull ?? const [])
+          .where((a) => a.id == id)
+          .firstOrNull;
+
+  /// Installments only apply to a plain expense on a credit card.
+  bool get _canPayInInstallments =>
+      _type == 'expense' && _accountById(_accountId)?.type == 'credit_card';
+
+  bool get _paysInInstallments =>
+      _installments.enabled && _canPayInInstallments;
 
   /// Alias key for this merchant. Null when the parser found no merchant, in
   /// which case there is nothing stable to remember the rule against.
@@ -120,6 +139,7 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
     _nameController.removeListener(_onNameChanged);
     _nameController.dispose();
     _descriptionController.dispose();
+    _installments.dispose();
     super.dispose();
   }
 
@@ -193,6 +213,10 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
                         prefixText: CurrencyFormatter.prefixFor(_currency),
                         border: const OutlineInputBorder(),
                       ),
+                      // The installment preview is computed from it.
+                      onChanged: (_) {
+                        if (_installments.enabled) setState(() {});
+                      },
                       validator: (value) {
                         final parsed = CurrencyFormatter.parse(
                             value ?? '', currency: _currency);
@@ -290,6 +314,7 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
                   setState(() {
                     _type = value;
                     _categorySelection = null;
+                    _installments.enabled = false;
                     if (value != 'transfer') _targetAccountId = null;
                     if (value != _kCardPayment) _cardAccountId = null;
                   });
@@ -306,7 +331,10 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
                     border: OutlineInputBorder(),
                   ),
                   items: _accountItems(_flatten(data)),
-                  onChanged: (value) => setState(() => _accountId = value),
+                  onChanged: (value) => setState(() {
+                    _accountId = value;
+                    _installments.enabled = false;
+                  }),
                   validator: (value) =>
                       value == null ? 'Select an account' : null,
                 ),
@@ -427,6 +455,20 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
 
               kGapXl,
               _buildWhenAndWhere(theme),
+
+              if (_canPayInInstallments) ...[
+                kGapLg,
+                InstallmentsSection(
+                  options: _installments,
+                  account: _accountById(_accountId),
+                  amount: CurrencyFormatter.parse(_amountController.text,
+                      currency: _currency),
+                  currency: _currency,
+                  purchaseDate: _occurredAt,
+                  onChanged: () => setState(() {}),
+                  toggleSubtitle: 'For a purchase the bank deferred',
+                ),
+              ],
 
               kGapXl,
               const Divider(),
@@ -998,10 +1040,39 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
       );
 
       final accounts = ref.read(accountsProvider).valueOrNull ?? const [];
-      final banks = ref.read(banksFutureProvider).valueOrNull ?? const [];
+      // Awaited rather than read: the billing cycle of a card purchase
+      // depends on the bank, and the list may not have landed yet.
+      final List<Bank> banks = await ref.read(banksFutureProvider.future);
 
-      final transactionId =
-          await ref.read(captureIngestServiceProvider).postTransaction(
+      final service = ref.read(captureIngestServiceProvider);
+      final card = _accountById(_accountId);
+      final cardRules = card?.creditCardRules;
+      if (_paysInInstallments && cardRules == null) {
+        throw Exception('This card has no billing rules configured, so it '
+            'cannot be split into installments.');
+      }
+      final bank = cardRules == null
+          ? null
+          : banks.where((b) => b.id == cardRules.bankId).firstOrNull ??
+              Bank(id: '0', name: 'Unknown', code: 'UNK');
+
+      final transactionId = _paysInInstallments
+          ? await service.postInstallmentPurchase(
+              message: _message,
+              parsed: parsed,
+              account: card!,
+              bank: bank!,
+              merchantDisplay: name,
+              description: _descriptionController.text,
+              categoryId: category.categoryId,
+              subCategoryId: category.subCategoryId,
+              expenseGroupId: _expenseGroupId,
+              movementType: _kindForType().movementType,
+              numCuotas: _installments.numCuotas,
+              hasInterest: !_installments.interestFree,
+              interestRate: _installments.monthlyRate,
+            )
+          : await service.postTransaction(
                 message: _message,
                 parsed: parsed,
                 accountId: _accountId!,
@@ -1046,9 +1117,12 @@ class _ReviewCaptureSheetState extends ConsumerState<ReviewCaptureSheet> {
 
       if (!mounted) return;
       Navigator.of(context).pop();
+      final what = _paysInInstallments
+          ? '$name in ${_installments.numCuotas} installments'
+          : name;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(extra > 0 ? 'Recorded $name and $extra more'
-                                : 'Recorded $name'),
+        content: Text(extra > 0 ? 'Recorded $what and $extra more'
+                                : 'Recorded $what'),
       ));
     } catch (e) {
       if (!mounted) return;

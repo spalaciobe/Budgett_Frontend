@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -1634,6 +1635,10 @@ class FinanceRepository {
     String? place,
     String? movementType,
     String status = 'paid',
+    /// Columns copied onto the parent and every cuota as they are — the
+    /// capture link, the payment instant and its location, when the purchase
+    /// came from a bank message. See [_installmentCarryColumns].
+    Map<String, dynamic> extraFields = const {},
   }) async {
     final userId = _client.auth.currentUser!.id;
     final dateStr =
@@ -1650,6 +1655,7 @@ class FinanceRepository {
 
     // 1. Insert the parent row.
     final parentRow = await _client.from('transactions').insert({
+      ...extraFields,
       'user_id': userId,
       'account_id': accountId,
       'amount': amount,
@@ -1692,6 +1698,7 @@ class FinanceRepository {
 
       final childRows = schedule
           .map((e) => {
+                ...extraFields,
                 'user_id': userId,
                 'account_id': accountId,
                 'parent_transaction_id': parentId,
@@ -1768,6 +1775,15 @@ class FinanceRepository {
         (row['installment_number'] as int): row['status'] as String,
     };
 
+    // The children are rebuilt from scratch, so what they inherited from the
+    // purchase (capture link, payment instant, location) is read back off
+    // the parent, which keeps it.
+    final parentCarry = _installmentCarry(await _client
+        .from('transactions')
+        .select(_installmentCarryColumns)
+        .eq('id', parentId)
+        .single());
+
     // 2. Recalculate parent billing info.
     final parentBillingPeriod =
         CreditCardCalculator.determineBillingPeriod(purchaseDate, rules, bank);
@@ -1820,6 +1836,7 @@ class FinanceRepository {
 
     final childRows = schedule
         .map((e) => {
+              ...parentCarry,
               'user_id': userId,
               'account_id': accountId,
               'parent_transaction_id': parentId,
@@ -1850,6 +1867,102 @@ class FinanceRepository {
         .toList();
 
     await _client.from('transactions').insert(childRows);
+  }
+
+  /// Columns an installment purchase shares with every one of its cuotas
+  /// beyond the ones [createInstallmentPurchase] writes itself: where the
+  /// purchase came from, and when and where it was paid.
+  static const _installmentCarryColumns =
+      'occurred_at, auto_captured, captured_message_id, '
+      'latitude, longitude, location_label';
+
+  /// The non-null [_installmentCarryColumns] of [row].
+  static Map<String, dynamic> _installmentCarry(Map<String, dynamic> row) => {
+        for (final column in _installmentCarryColumns.split(', '))
+          if (row[column] != null) column: row[column],
+      };
+
+  /// Turns the single expense [transactionId] into an installment purchase.
+  ///
+  /// The new purchase is written first and the original row deleted last, so
+  /// a failure part-way leaves the expense as it was rather than missing.
+  /// Deleting it unwinds its balance effect through the triggers; the cuotas
+  /// add theirs back, so an interest-free conversion leaves the balance
+  /// where it was. A captured message pointing at the original is moved to
+  /// the purchase, which also inherits its payment instant and location.
+  ///
+  /// Returns the parent transaction id.
+  Future<String> convertToInstallmentPurchase({
+    required String transactionId,
+    required String accountId,
+    required double amount,
+    required int numCuotas,
+    required bool hasInterest,
+    required double interestRate,
+    required DateTime purchaseDate,
+    required String currency,
+    required String description,
+    required CreditCardRules rules,
+    required Bank bank,
+    String? categoryId,
+    String? subCategoryId,
+    String? expenseGroupId,
+    String? notes,
+    String? place,
+    String? movementType,
+    String status = 'paid',
+  }) async {
+    final original = await _client
+        .from('transactions')
+        .select(_installmentCarryColumns)
+        .eq('id', transactionId)
+        .single();
+    final carry = _installmentCarry(original);
+
+    final parentId = await createInstallmentPurchase(
+      accountId: accountId,
+      amount: amount,
+      numCuotas: numCuotas,
+      hasInterest: hasInterest,
+      interestRate: interestRate,
+      purchaseDate: purchaseDate,
+      currency: currency,
+      description: description,
+      rules: rules,
+      bank: bank,
+      categoryId: categoryId,
+      subCategoryId: subCategoryId,
+      expenseGroupId: expenseGroupId,
+      notes: notes,
+      place: place,
+      movementType: movementType,
+      status: status,
+      extraFields: carry,
+    );
+
+    try {
+      await _client.from('transactions').delete().eq('id', transactionId);
+    } catch (e) {
+      // Both rows standing would count the expense twice; drop the new one
+      // (its cuotas cascade) and leave the original untouched.
+      await _client.from('transactions').delete().eq('id', parentId);
+      rethrow;
+    }
+
+    // Deleting the original cleared the message's link (ON DELETE SET NULL).
+    // The money is already right by now, so a failure here only costs the
+    // inbox its "recorded as" link — not worth undoing the conversion for.
+    final captureId = carry['captured_message_id'] as String?;
+    if (captureId != null) {
+      try {
+        await _client
+            .from('captured_messages')
+            .update({'transaction_id': parentId}).eq('id', captureId);
+      } catch (e) {
+        debugPrint('Could not relink capture $captureId to $parentId: $e');
+      }
+    }
+    return parentId;
   }
 
   /// Fetches the parent installment transaction for a given child.

@@ -408,7 +408,7 @@ class _TxTile extends StatelessWidget {
         style: theme.textTheme.bodySmall,
       ),
       trailing: Text(
-        '$sign${CurrencyFormatter.format(tx.amount)}',
+        '$sign${CurrencyFormatter.format(tx.amount, currency: tx.currency)}',
         style: theme.textTheme.bodyMedium
             ?.copyWith(color: color, fontWeight: FontWeight.w600),
       ),

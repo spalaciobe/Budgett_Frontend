@@ -93,7 +93,7 @@ class RecurringTransactionsScreen extends ConsumerWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        CurrencyFormatter.format(item.amount),
+                        CurrencyFormatter.format(item.amount, currency: item.currency),
                         style: AppText.amount.copyWith(
                           color: item.type == 'income'
                               ? context.positive
